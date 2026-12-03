@@ -1,9 +1,11 @@
 import pool from '../config/db.js';
 
 export const NotificationModel = {
+    // age_seconds dihitung di database supaya tidak terpengaruh beda zona waktu browser/server
     getByUserId: async (userId: number) => {
         const [rows] = await pool.query(
-            'SELECT * FROM notifications WHERE user_id = ? ORDER BY created_at DESC',
+            `SELECT *, GREATEST(0, TIMESTAMPDIFF(SECOND, created_at, NOW())) AS age_seconds
+             FROM notifications WHERE user_id = ? ORDER BY created_at DESC`,
             [userId]
         );
         return rows;

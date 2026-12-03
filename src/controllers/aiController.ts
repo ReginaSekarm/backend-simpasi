@@ -215,6 +215,11 @@ export const recommendMenu = async (req: Request, res: Response): Promise<void> 
     const userId = res.locals.userId;
     const role = res.locals.role;
     const { babyId, allergies } = req.body;
+    const rawConversationId = req.body.conversationId ?? req.body.conversation_id;
+    const hasConversationId =
+        rawConversationId !== undefined &&
+        rawConversationId !== null &&
+        String(rawConversationId).trim() !== '';
     const availableIngredients = String(req.body.availableIngredients ?? '').trim();
 
     if (!userId) {
@@ -229,6 +234,11 @@ export const recommendMenu = async (req: Request, res: Response): Promise<void> 
 
     if (availableIngredients === '') {
         res.status(400).json({ success: false, message: 'Bahan di rumah wajib diisi!' });
+        return;
+    }
+
+    if (hasConversationId && Number.isNaN(Number(rawConversationId))) {
+        res.status(400).json({ success: false, message: 'conversationId harus berupa angka!' });
         return;
     }
 
@@ -249,6 +259,21 @@ export const recommendMenu = async (req: Request, res: Response): Promise<void> 
         if (!(await canUseBaby(userId, role, baby.id))) {
             res.status(403).json({ success: false, message: 'Anda hanya bisa memakai data anak milik sendiri!' });
             return;
+        }
+
+        // lanjutkan obrolan yang sudah ada (kalau tidak dikirim, obrolan baru dibuat setelah AI berhasil menjawab)
+        let conversationId: number | undefined;
+        if (hasConversationId) {
+            const conversation = await AiModel.getConversationById(Number(rawConversationId));
+            if (!conversation || Number(conversation.user_id) !== Number(userId)) {
+                res.status(404).json({ success: false, message: 'Obrolan tidak ditemukan!' });
+                return;
+            }
+            if (conversation.baby_id !== null && Number(conversation.baby_id) !== Number(baby.id)) {
+                res.status(400).json({ success: false, message: 'Obrolan ini milik data anak yang berbeda!' });
+                return;
+            }
+            conversationId = Number(conversation.id);
         }
 
         if (typeof allergies === 'string') {
@@ -434,12 +459,19 @@ Tulis ulang kedua resep secara terpisah (dipisahkan dengan "---") dari awal dan 
             throw aiErr;
         }
 
-        const historyId = await AiModel.saveHistory(userId, availableIngredients, aiResponse, baby.id);
+        const { historyId, conversationId: savedConversationId } = await AiModel.saveMessage(
+            userId,
+            availableIngredients,
+            aiResponse,
+            baby.id,
+            conversationId
+        );
 
         res.status(200).json({
             success: true,
             data: {
                 historyId,
+                conversationId: savedConversationId,
                 babyId: baby.id,
                 babyName: baby.full_name,
                 ageMonths,

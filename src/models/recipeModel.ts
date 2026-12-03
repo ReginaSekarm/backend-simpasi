@@ -34,6 +34,51 @@ const matchesCategory = (recipe: any, categoryKey: string): boolean => {
     return keywords.some((keyword) => text.includes(' ' + keyword + ' '));
 };
 
+// ---------- Deteksi otomatis tabel komentar ----------
+// Mencari tabel yang punya kolom recipe_id, user_id, dan isi komentar, lalu
+// membuat subquery penghitung komentar. Hasil disimpan supaya hanya dicek sekali.
+const PARENT_COLUMNS = ['parent_id', 'parent_comment_id', 'reply_to_id', 'reply_to', 'comment_id'];
+const CONTENT_COLUMNS = ['content', 'comment', 'isi', 'text', 'message'];
+
+let commentCountSql: string | null = null;
+
+const detectCommentCountSql = async (): Promise<string | null> => {
+    if (commentCountSql) return commentCountSql;
+
+    const [rows]: any = await pool.query(
+        `SELECT TABLE_NAME AS t, COLUMN_NAME AS c
+         FROM information_schema.COLUMNS
+         WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME <> 'recipes'`
+    );
+
+    const tables: Record<string, string[]> = {};
+    for (const row of rows) {
+        (tables[row.t] ??= []).push(String(row.c).toLowerCase());
+    }
+
+    const candidates = Object.entries(tables).filter(
+        ([, cols]) =>
+            cols.includes('recipe_id') &&
+            cols.includes('user_id') &&
+            CONTENT_COLUMNS.some((c) => cols.includes(c))
+    );
+    if (candidates.length === 0) return null;
+
+    // utamakan tabel yang namanya mengandung "comment"
+    const picked = candidates.find(([name]) => name.toLowerCase().includes('comment')) ?? candidates[0]!;
+    const [tableName, cols] = picked;
+    const parentCol = PARENT_COLUMNS.find((c) => cols.includes(c));
+
+    commentCountSql =
+        `(SELECT COUNT(*) FROM \`${tableName}\` c
+           WHERE c.recipe_id = r.id
+             ${parentCol ? `AND c.\`${parentCol}\` IS NULL` : ''}
+             AND c.user_id <> r.created_by)`;
+
+    console.log(`[getAllByKader] tabel komentar terdeteksi: ${tableName}, kolom induk: ${parentCol ?? '(tidak ada)'}`);
+    return commentCountSql;
+};
+
 export const RecipeModel = {
     // user: resep terpublikasi, bisa difilter usia, bahan makanan, dan nama
     getPublished: async (filters?: { ageCategory?: string | undefined; search?: string | undefined; bahan?: string[] | undefined }) => {
@@ -68,21 +113,42 @@ export const RecipeModel = {
     },
 
     // kader: lihat resep miliknya, bisa difilter status dan dicari berdasarkan nama
+    // comments_count = jumlah komentar utama dari pengguna lain (komentar kader sendiri tidak dihitung)
+    // Jika penghitungan komentar gagal, otomatis pakai query biasa supaya daftar resep tetap tampil.
     getAllByKader: async (kaderId: number, status?: 'draft' | 'terpublikasi', search?: string) => {
-        let query = 'SELECT * FROM recipes WHERE created_by = ?';
-        const params: any[] = [kaderId];
+        const filterSql: string[] = [];
+        const filterParams: any[] = [];
 
         if (status) {
-            query += ' AND status = ?';
-            params.push(status);
+            filterSql.push('AND r.status = ?');
+            filterParams.push(status);
         }
         if (search) {
-            query += ' AND title LIKE ?';
-            params.push(`%${search}%`);
+            filterSql.push('AND r.title LIKE ?');
+            filterParams.push(`%${search}%`);
+        }
+        const tail = `${filterSql.join(' ')} ORDER BY r.created_at DESC`;
+
+        try {
+            const countSql = await detectCommentCountSql();
+            if (!countSql) {
+                console.error('[getAllByKader] tabel komentar tidak ditemukan di database, badge komentar dinonaktifkan');
+            } else {
+                const [rows] = await pool.query(
+                    `SELECT r.*, ${countSql} AS comments_count
+                     FROM recipes r WHERE r.created_by = ? ${tail}`,
+                    [kaderId, ...filterParams]
+                );
+                return rows;
+            }
+        } catch (error: any) {
+            console.error('[getAllByKader] hitung komentar gagal, pakai query biasa:', error?.sqlMessage || error?.message);
         }
 
-        query += ' ORDER BY created_at DESC';
-        const [rows] = await pool.query(query, params);
+        const [rows] = await pool.query(
+            `SELECT r.* FROM recipes r WHERE r.created_by = ? ${tail}`,
+            [kaderId, ...filterParams]
+        );
         return rows;
     },
 
